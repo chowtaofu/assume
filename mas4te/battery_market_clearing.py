@@ -13,6 +13,8 @@ from operator import itemgetter
 import pyomo.environ as pyo
 import requests
 
+import math 
+
 from assume.common.market_objects import MarketConfig, Order, Orderbook
 from assume.markets.base_market import MarketRole
 
@@ -22,8 +24,9 @@ logger = logging.getLogger(__name__)
 BLOCKCHAIN_ADDRESS_FIELD = "blockchain_address"
 # order field the clearing fills with the matched counterparties (JSON string)
 MATCHES_FIELD = "matches"
-# volumes below this are treated as zero when splitting matches
-VOLUME_EPS = 1e-9
+# Treat tiny solver residuals as zero (HiGHS numerical tolerance).
+# This must exceed the 1e-8 permitted volume gap in the two-stage solve.
+VOLUME_EPS = 1e-6
 
 
 def validate_unique_bid_ids(orderbook: Orderbook) -> None:
@@ -107,6 +110,7 @@ def match_counterparties(
 
     for order in supply_queue + demand_queue:
         order[MATCHES_FIELD] = json.dumps(matches[id(order)], default=str)
+
 
 
 def send_market_results(
@@ -194,6 +198,79 @@ def calculate_meta(
         "only_hours": product[2],
     }
 
+def haversine_km(lat1, lon1, lat2, lon2):
+    """Distance in km between two points given as lat/lon in degrees."""
+    lat1, lon1, lat2, lon2 = map(math.radians, (lat1, lon1, lat2, lon2))
+    h = (
+        math.sin((lat2 - lat1) / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    )
+    return 2 * 6371 * math.asin(math.sqrt(h))
+
+
+def add_distance_matching(model, supply_orders, demand_orders):
+    """Adds the matching LP to the Pyomo model (replaces the old objective)."""
+
+    dist = {}
+    for s in supply_orders:
+        for d in demand_orders:
+            same_market = _order_location(s) == _order_location(d)
+            price_ok = d["price"] >= s["price"]  # delete this to ignore prices
+            if same_market and price_ok:
+                dist[s["bid_id"], d["bid_id"]] = haversine_km(
+                    s["lat"], s["lon"], d["lat"], d["lon"]
+        )
+
+    model.pairs = pyo.Set(initialize=list(dist), dimen=2)
+    model.flow = pyo.Var(model.pairs, domain=pyo.NonNegativeReals)
+
+    model.link_supply = pyo.ConstraintList()
+    for s in supply_orders:
+        model.link_supply.add(
+            model.supply_volume[s["bid_id"]]
+            == sum(model.flow[p] for p in dist if p[0] == s["bid_id"])
+        )
+    model.link_demand = pyo.ConstraintList()
+    for d in demand_orders:
+        model.link_demand.add(
+            model.demand_volume[d["bid_id"]]
+            == sum(model.flow[p] for p in dist if p[1] == d["bid_id"])
+        )
+
+    # Stage 1: maximise total matched volume, independent of distance.
+    # The second stage is added in clear() after this model is solved.
+    model.pair_distance = pyo.Param(model.pairs, initialize=dist)
+    model.total_matched_volume = pyo.Expression(
+        expr=sum(model.flow[p] for p in model.pairs)
+    )
+    model.objective = pyo.Objective(
+        expr=model.total_matched_volume,
+        sense=pyo.maximize,
+    )
+
+
+def assign_matches_from_flows(supply_orders, demand_orders, pair_flows, clear_price):
+    """Writes the LP result into order["matches"] (same format as before)."""
+    by_id = {o["bid_id"]: o for o in supply_orders + demand_orders}
+    matches = {bid_id: [] for bid_id in by_id}
+
+    for (s_id, d_id), volume in pair_flows.items():
+        if volume <= VOLUME_EPS or s_id not in by_id or d_id not in by_id:
+            continue  # skip pairs that don't actually trade
+        trade_id = str(uuid.uuid4())  # same id on both sides of a trade
+        for me, other in ((s_id, d_id), (d_id, s_id)):
+            matches[me].append(
+                {
+                    "trade_id": trade_id,
+                    "bid_id": other,
+                    BLOCKCHAIN_ADDRESS_FIELD: by_id[other][BLOCKCHAIN_ADDRESS_FIELD],
+                    "volume": volume,
+                    "price": clear_price,
+                }
+            )
+
+    for bid_id, order in by_id.items():
+        order[MATCHES_FIELD] = json.dumps(matches[bid_id], default=str)
 
 class BatteryClearing(MarketRole):
     """Joint market clearing for one or more battery markets (locations).
@@ -219,7 +296,7 @@ class BatteryClearing(MarketRole):
 
     # ASSUME checks that these are listed in ``MarketConfig.additional_fields``
     # and present on every order
-    required_fields = ["c_rate", BLOCKCHAIN_ADDRESS_FIELD]
+    required_fields = ["c_rate", BLOCKCHAIN_ADDRESS_FIELD, "lat", "lon"]
 
     def __init__(self, marketconfig: MarketConfig):
         super().__init__(marketconfig)
@@ -400,21 +477,22 @@ class BatteryClearing(MarketRole):
         accepted_orders = []
         rejected_orders = []
         for supply_order in supply_orders:
-            volume = model.supply_volume[supply_order["bid_id"]].value
-            supply_order["accepted_volume"] = volume
-
-            if volume > 0:
+            volume = model.supply_volume[supply_order["bid_id"]].value or 0.0
+            # Numerical solver residuals are not meaningful accepted trades.
+            if volume > VOLUME_EPS:
+                supply_order["accepted_volume"] = volume
                 accepted_orders.append(supply_order)
             else:
+                supply_order["accepted_volume"] = 0.0
                 rejected_orders.append(supply_order)
 
         for demand_order in demand_orders:
-            volume = model.demand_volume[demand_order["bid_id"]].value
-            demand_order["accepted_volume"] = -volume
-
-            if volume > 0:
+            volume = model.demand_volume[demand_order["bid_id"]].value or 0.0
+            if volume > VOLUME_EPS:
+                demand_order["accepted_volume"] = -volume
                 accepted_orders.append(demand_order)
             else:
+                demand_order["accepted_volume"] = 0.0
                 rejected_orders.append(demand_order)
 
         return accepted_orders, rejected_orders
@@ -530,11 +608,41 @@ class BatteryClearing(MarketRole):
             exclusive_groups,
         )
 
-        # set the model objective (joint welfare across all markets)
-        self.set_model_objective(model)
+        # if distance matching is switched on, match by distance; else old behaviour
+        match_by_distance = self.marketconfig.param_dict.get("match_by_distance")
+        if match_by_distance:
+            add_distance_matching(model, all_supply_orders, all_demand_orders)
+        else:
+            self.set_model_objective(model)
 
-        # run optimization (joint clearing)
+        # Stage 1 (distance mode): find the maximum feasible traded volume.
+        # In old mode, this is still the original welfare-maximising solve.
         self.solve_model(model, solver="highs")
+
+        if match_by_distance and len(model.pairs) > 0:
+            max_volume = pyo.value(model.total_matched_volume)
+            if max_volume > VOLUME_EPS:
+                # Stage 2: retain (within numerical tolerance) the maximum
+                # traded volume, then minimise volume-weighted distance.
+                model.objective.deactivate()
+                model.volume_target = pyo.Constraint(
+                    expr=model.total_matched_volume >= max_volume - 1e-8
+                )
+                model.distance_objective = pyo.Objective(
+                    expr=sum(
+                        model.flow[p] * model.pair_distance[p]
+                        for p in model.pairs
+                    ),
+                    sense=pyo.minimize,
+                )
+                self.solve_model(model, solver="highs")
+
+        # read the final pair flows (None if the old clearing is used)
+        pair_flows = (
+            {p: v.value or 0.0 for p, v in model.flow.items()}
+            if match_by_distance
+            else None
+        )
 
         # get accepted orders
         accepted_orders, rejected_orders = self.get_accepted_rejected_orders(
@@ -557,7 +665,14 @@ class BatteryClearing(MarketRole):
             for order in loc_accepted:
                 order["accepted_price"] = clear_price
 
-            match_counterparties(loc_accepted_supply, loc_accepted_demand, clear_price)
+            if pair_flows is not None:
+                assign_matches_from_flows(
+                    loc_accepted_supply, loc_accepted_demand, pair_flows, clear_price
+                )
+            else:
+                match_counterparties(
+                    loc_accepted_supply, loc_accepted_demand, clear_price
+                )
 
             for order in loc_rejected:
                 order["accepted_volume"] = 0
@@ -567,7 +682,7 @@ class BatteryClearing(MarketRole):
             label = f"[{loc}] " if loc is not None else ""
             print(f"{label}Clearing price: {clear_price * 100} ct./kWh")
             print(
-                f"{label}{sum(abs(o['accepted_volume']) for o in loc_accepted_demand)} kWh traded volume"
+                f"{label}{sum(abs(o['accepted_volume']) for o in loc_accepted_demand)} kW traded volume"
             )
             print("----------------------------------------")
 

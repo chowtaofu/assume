@@ -174,6 +174,12 @@ class LLMStrategy(BaseStrategy):
 
             volume = quantity if self.role == "sell" else -quantity
 
+            # Skip any bid that doesn't include both coordinates: without lat and lon
+            # the clearing can't calculate the distance to a partner, so the bid is dropped
+            if bid.get("lat") is None or bid.get("lon") is None:
+                print(f"Skipping bid without location: {bid}")  # log which bid was dropped
+                continue  # move on to the next bid in the loop 
+
             # prefix with the unit id, agents number their bids independently
             # and the clearing needs unique bid ids to report the matches
             order = {
@@ -187,6 +193,8 @@ class LLMStrategy(BaseStrategy):
                 "only_hours": only_hours if only_hours is not None else [],
                 "c_rate": c_rate,
                 "blockchain_address": bid["blockchain_address"],
+                "lat": float(bid.get("lat")),
+                "lon": float(bid.get("lon")),
             }
 
             orders.append(order)

@@ -215,8 +215,8 @@ def init(world: World, n=1):
                     first_delivery=timedelta(hours=12),
                 )
             ],  # delivery will take place 12 hours after market close
-            additional_fields=["c_rate", "blockchain_address"],
-            param_dict={"allowed_c_rates": [1]},
+            additional_fields=["c_rate", "blockchain_address", "lat", "lon"],
+            param_dict={"allowed_c_rates": [1], "match_by_distance": True},
             minimum_bid_price=0,
             volume_unit="kW",
         ),
